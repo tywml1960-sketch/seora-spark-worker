@@ -42,6 +42,8 @@ SPARK_TOKEN = os.environ.get("SEORA_SPARK_TOKEN", "")
 STATE_PATH = os.environ.get("SEORA_STATE", "/tmp/spark_loop_state.json")
 WORKER_ID = os.environ.get("SEORA_WORKER_ID") or ("spark-loop-" + str(int(time.time())))
 POLL_S = int(os.environ.get("SEORA_POLL_S", "20"))
+# a running job older than this is treated as abandoned, not as a busy worker
+STALE_S = int(os.environ.get("SEORA_STALE_S", "90"))
 LEASE_MS = int(os.environ.get("SEORA_LEASE_MS", "90000"))
 UA = "SeoraSparkLoop/1.0"
 
