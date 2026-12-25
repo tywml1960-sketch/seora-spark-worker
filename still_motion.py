@@ -265,6 +265,7 @@ def render_depth_dolly(still, out, seconds=4, fps=24, max_bytes=700_000, size="1
                        amplitude=46.0, vertical=16.0, push=0.05):
     """Still -> depth-displaced dolly -> mp4. Returns None if depth is unavailable."""
     if not _ensure_deps():
+        print("[depth] deps unavailable, falling back", file=sys.stderr)
         return None
     import numpy as np
 
@@ -299,7 +300,8 @@ def render_depth_dolly(still, out, seconds=4, fps=24, max_bytes=700_000, size="1
         proc.stdin.close()
         if proc.wait() != 0:
             raise RuntimeError("ffmpeg failed on depth dolly")
-    except Exception:
+    except Exception as ex:
+        print("[depth] render failed: %r" % (ex,), file=sys.stderr)
         try:
             proc.kill()
         except Exception:
@@ -311,21 +313,17 @@ def render_depth_dolly(still, out, seconds=4, fps=24, max_bytes=700_000, size="1
                 pass
         return None
 
-    for crf in (22, 26, 29, 33, 36):
-        if crf != 22:
-            subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", tmp_out,
-                            "-c:v", "libx264", "-crf", str(crf), "-preset", "veryfast",
-                            "-pix_fmt", "yuv420p", "-movflags", "+faststart", out],
-                           check=True, capture_output=True)
-        else:
-            os.replace(tmp_out, out)
-            tmp_out = out + ".re.mp4"
+    # first pass is already in tmp_out; shrink it until it fits the byte budget
+    os.replace(tmp_out, out)
+    for crf in (26, 29, 33, 36, 40):
         if os.path.getsize(out) <= max_bytes:
             break
-    try:
-        os.remove(tmp_out)
-    except OSError:
-        pass
+        redo = out + ".re.mp4"
+        subprocess.run([FFMPEG, "-y", "-loglevel", "error", "-i", out,
+                        "-c:v", "libx264", "-crf", str(crf), "-preset", "veryfast",
+                        "-pix_fmt", "yuv420p", "-movflags", "+faststart", redo],
+                       check=True, capture_output=True)
+        os.replace(redo, out)
     return probe(out)
 
 def make(prompt=None, image=None, seconds=4, move="drift", out="clip.mp4", fps=24,
