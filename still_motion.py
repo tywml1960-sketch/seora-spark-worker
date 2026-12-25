@@ -167,7 +167,7 @@ def render(still, out, seconds=4, fps=24, move="drift", max_bytes=700_000, size=
     vf = ("crop=iw:ih*0.91:0:0,"
           "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
           "zoompan=%s:s=%dx%d:fps=%d:d=%d,"
-          "noise=alls=5:allf=t+u,vignette=PI/5,format=yuv420p"
+          "noise=alls=5:allf=t+u,vignette=PI/9,format=yuv420p"
           % (sw, sh, sw, sh, expr, w, h, fps, frames))
     for crf in (23, 26, 29, 33, 36):
         subprocess.run([FFMPEG, "-y", "-loop", "1", "-i", still, "-vf", vf,
