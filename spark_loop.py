@@ -33,11 +33,6 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-# Imported at module scope on purpose: still_motion warms the depth stack (pip
-# install and the model download) when it is imported. Doing that here means the
-# cost lands before the loop starts polling, not inside the user's first job.
-import still_motion
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
@@ -257,6 +252,8 @@ def do_video(job, state):
         if r.returncode != 0:
             raise RuntimeError("gpu_worker exit %d: %s" % (r.returncode, (r.stderr or r.stdout)[-200:]))
         return None  # gpu_worker posts its own result
+
+    import still_motion
 
     prompt = job.get("caption") or job.get("prompt") or "cinematic scene"
     seconds = float(job.get("seconds") or 4)
