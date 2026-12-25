@@ -2,18 +2,20 @@ name: spark-worker
 
 # The durable half of the Spark fleet: the video worker needs ffmpeg, which a
 # Cloudflare Worker does not have, so it runs here on a schedule instead.
-# Each run polls for ~9 minutes and exits; the state cache carries the loop's
+# One firing polls for ~5h45m and exits; the state cache carries the loop's
 # state file from run to run, so it resumes instead of starting over.
+# The cron fires every 6 hours, so even a late or skipped firing leaves a short
+# gap at most, and overlapping runs keep a worker alive almost all the time.
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "0 */6 * * *"
   workflow_dispatch:
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 355
     steps:
       - name: restore loop state
         uses: actions/cache/restore@v4
@@ -35,13 +37,13 @@ jobs:
       - name: ffmpeg
         run: command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
 
-      - name: poll for 9 minutes
+      - name: poll for 5 hours 45 minutes
         env:
           SEORA_WORKER_KEY: ${{ secrets.SEORA_WORKER_KEY }}
           SEORA_STATE: ${{ github.workspace }}/state/spark_loop_state.json
           SEORA_POLL_S: "15"
         run: |
-          timeout 540 python3 worker/spark_loop.py || true
+          timeout 20700 python3 worker/spark_loop.py || true
           echo "--- state ---"
           cat state/spark_loop_state.json || true
 
