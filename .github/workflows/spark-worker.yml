@@ -57,6 +57,17 @@ jobs:
             echo "WORKER KEY REFUSED: stats returned $code"
             exit 1
           fi
+      - name: queue snapshot
+        env:
+          SEORA_WORKER_KEY: ${{ secrets.SEORA_WORKER_KEY }}
+        run: |
+          set +e
+          echo "--- stats ---"
+          curl -s -m 20 -H "x-video-worker-key: $SEORA_WORKER_KEY" "https://seoraai.tyw-m-l1960.workers.dev/api/video-worker?op=stats" | head -c 800
+          echo
+          echo "--- leases ---"
+          curl -s -m 20 -H "x-video-worker-key: $SEORA_WORKER_KEY" "https://seoraai.tyw-m-l1960.workers.dev/api/video-worker?op=leases" | head -c 800
+          echo
       - name: poll for 5 hours 45 minutes
         env:
           SEORA_WORKER_KEY: ${{ secrets.SEORA_WORKER_KEY }}
