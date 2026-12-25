@@ -39,6 +39,18 @@ jobs:
       - name: ffmpeg
         run: command -v ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
 
+      - name: worker key check
+        env:
+          SEORA_WORKER_KEY: ${{ secrets.SEORA_WORKER_KEY }}
+        run: |
+          set +e
+          code=$(curl -s -o /tmp/stats.txt -w '%{http_code}' -H "x-video-worker-key: $SEORA_WORKER_KEY" "https://seoraai.tyw-m-l1960.workers.dev/api/video-worker?op=stats")
+          echo "stats http $code"
+          head -c 400 /tmp/stats.txt
+          echo
+          code2=$(curl -s -o /tmp/alive.txt -w '%{http_code}' -H "x-video-worker-key: $SEORA_WORKER_KEY" "https://seoraai.tyw-m-l1960.workers.dev/api/video-worker?op=aliveAt")
+          echo "aliveAt http $code2"
+          head -c 200 /tmp/alive.txt
       - name: poll for 5 hours 45 minutes
         env:
           SEORA_WORKER_KEY: ${{ secrets.SEORA_WORKER_KEY }}
