@@ -360,7 +360,7 @@ def make(prompt=None, image=None, seconds=4, move="drift", out="clip.mp4", fps=2
             "note": "الصورة مولّدة بالذكاء الاصطناعي، والحركة حركة كاميرا حقيقية عليها — مش فيديو مولّد"}
     if depth_err:
         meta["depth_error"] = depth_err
-        meta["motion"] = "still+camera-move[" + depth_err.split(":")[0][:12] + "]"
+        meta["motion"] = "still+camera-move[" + depth_err.replace("RuntimeError: ", "")[:70] + "]"
     return meta
 
 
