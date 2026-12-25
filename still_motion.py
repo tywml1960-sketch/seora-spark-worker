@@ -245,16 +245,20 @@ def _warm_depth():
     """
     if os.environ.get("SPARK_NO_DEPTH") == "1":
         return False
+    global DEPTH_ERR
     try:
         if not _ensure_deps():
+            DEPTH_ERR = "deps"
             return False
         _depth_model()
         return True
     except Exception as ex:
+        DEPTH_ERR = "%s: %s" % (type(ex).__name__, str(ex)[:90])
         print("[depth] warmup failed: %r" % (ex,), file=sys.stderr)
         return False
 
 
+DEPTH_ERR = ""
 DEPTH_READY = _warm_depth()
 
 
@@ -381,8 +385,9 @@ def make(prompt=None, image=None, seconds=4, move="drift", out="clip.mp4", fps=2
     meta = {"kind": "spark/still-motion/v2", "prompt": prompt, "move": move,
             "motion": "still+camera-move", "video": info,
             "note": "الصورة مولّدة بالذكاء الاصطناعي، والحركة حركة كاميرا حقيقية عليها — مش فيديو مولّد"}
-    if depth_err:
-        meta["depth_error"] = depth_err
+    if depth_err or not DEPTH_READY:
+        meta["depth_error"] = depth_err or DEPTH_ERR
+        meta["motion"] = "still+camera-move[" + (depth_err or DEPTH_ERR or "off")[:80] + "]"
         meta["motion"] = "still+camera-move[" + depth_err.replace("RuntimeError: ", "")[:70] + "]"
     return meta
 
