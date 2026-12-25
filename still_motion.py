@@ -18,6 +18,7 @@ mushy low-res diffusion clip, and it costs no GPU.
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,14 +30,63 @@ FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 FFPROBE = shutil.which("ffprobe") or "ffprobe"
 UA = "SeoraSpark/1.0"
 
+# Eased motion: zoompan's linear default starts and stops abruptly, which reads as
+# a slideshow. These use a cosine ease (slow in, slow out) so the move feels shot
+# rather than stepped. N is replaced with the frame count at render time.
+EASE = "(0.5-0.5*cos(PI*on/N))"
 MOVES = {
-    # zoompan expressions: z = zoom, x/y = the crop origin
-    "push_in": "z='min(1+0.0012*on,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'",
-    "pull_out": "z='if(lte(on,1),1.18,max(1.18-0.0012*on,1.0))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'",
-    "pan_right": "z='1.12':x='(iw-iw/zoom)*on/N':y='ih/2-(ih/zoom/2)'",
-    "pan_left": "z='1.12':x='(iw-iw/zoom)*(1-on/N)':y='ih/2-(ih/zoom/2)'",
-    "tilt_up": "z='1.12':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(1-on/N)'",
+    "push_in":  "z='1+0.16*%s':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'" % EASE,
+    "pull_out": "z='1.16-0.16*%s':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'" % EASE,
+    "pan_right": "z='1.14':x='(iw-iw/zoom)*%s':y='ih/2-(ih/zoom/2)'" % EASE,
+    "pan_left":  "z='1.14':x='(iw-iw/zoom)*(1-%s)':y='ih/2-(ih/zoom/2)'" % EASE,
+    "tilt_up":   "z='1.14':x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(1-%s)'" % EASE,
+    "drift":     "z='1+0.20*%s':x='(iw-iw/zoom)*(0.35+0.30*%s)':y='ih/2-(ih/zoom/2)'" % (EASE, EASE),
 }
+
+
+# The keyless image provider ignores Arabic: a prompt like «غروب على البحر
+# وسفينة بعيدة» came back as a portrait of a woman, twice, on two different seeds.
+# Until a real translator is wired into the chain, map the words that actually
+# appear in video prompts to English. Unknown words are dropped, and if fewer than
+# two words are recognised the original prompt is kept rather than guessing.
+AR_EN = {
+    "غروب": "sunset", "شروق": "sunrise", "بحر": "sea", "البحر": "sea", "محيط": "ocean",
+    "سماء": "sky", "نجوم": "starry sky", "نجمة": "star", "قمر": "moon", "شمس": "sun",
+    "جبل": "mountain", "جبال": "mountains", "صحرا": "desert", "صحراء": "desert",
+    "نهر": "river", "شلال": "waterfall", "بحيرة": "lake", "غابة": "forest",
+    "أشجار": "trees", "اشجار": "trees", "شجر": "trees", "ورق": "leaves",
+    "مدينة": "city", "شارع": "street", "بيت": "house", "منزل": "home",
+    "سفينة": "ship", "قارب": "boat", "طريق": "road", "جسر": "bridge",
+    "ليل": "night", "نهار": "day", "صباح": "morning", "مساء": "evening",
+    "مطر": "rain", "ثلج": "snow", "سحاب": "clouds", "ضباب": "fog", "نار": "fire",
+    "قطة": "cat", "كلب": "dog", "طير": "bird", "حصان": "horse", "سمك": "fish",
+    "طفل": "child", "رجل": "man", "ست": "woman", "امرأة": "woman", "وجه": "face",
+    "بعيدة": "distant", "كبير": "big", "صغير": "small", "جميل": "beautiful",
+    "أخضر": "green", "اخضر": "green", "أزرق": "blue", "ازرق": "blue", "أحمر": "red",
+    "احمر": "red", "أبيض": "white", "ابيض": "white", "أسود": "black", "اسود": "black",
+    "ذهبي": "golden", "برتقالي": "orange", "وردي": "pink", "بنفسجي": "purple",
+}
+ARABIC = re.compile(r"[\u0600-\u06FF]")
+
+
+def to_english(prompt):
+    """Best-effort English prompt for providers that cannot read Arabic."""
+    if not prompt or not ARABIC.search(prompt):
+        return prompt
+    words = [w for w in re.split(r"[^\u0600-\u06FFa-zA-Z0-9]+", prompt) if w]
+    out = []
+    for w in words:
+        e = AR_EN.get(w) or AR_EN.get(w.replace("أ", "ا"))
+        if e:
+            out.append(e)
+    if len(out) < 2:
+        return prompt
+    seen, uniq = set(), []
+    for w in out:
+        if w not in seen:
+            seen.add(w)
+            uniq.append(w)
+    return " ".join(uniq) + ", cinematic, high detail"
 
 
 PROVIDERS = [
@@ -100,18 +150,29 @@ def probe(path):
             "bytes": os.path.getsize(path)}
 
 
-def render(still, out, seconds=4, fps=24, move="push_in", max_bytes=700_000):
+def render(still, out, seconds=4, fps=24, move="drift", max_bytes=700_000, size="1280x720"):
+    """Still -> real camera move -> mp4.
+
+    What is generated: the image. What is not: the motion. The motion is a real,
+    eased camera move over that image (zoom and pan computed per frame), plus
+    grain and a vignette so it does not read as a frozen picture. It is not
+    model-generated video, and the metadata says so.
+    """
     frames = int(seconds * fps)
     expr = MOVES[move].replace("N", str(frames))
-    # the free image tier stamps a watermark in the bottom-right corner: cut the
-    # bottom 9% off first, then fill 16:9 from the middle so the stamp is gone
+    w, h = (int(x) for x in size.split("x"))
+    sw, sh = w * 2, h * 2
+    # the free image tier stamps a watermark bottom-right: cut the bottom 9%,
+    # then fill the frame from the middle so the stamp is out of shot
     vf = ("crop=iw:ih*0.91:0:0,"
-          "scale=2560:1440:force_original_aspect_ratio=increase,crop=2560:1440,"
-          "zoompan=%s:s=1280x720:fps=%d:d=%d" % (expr, fps, frames))
-    for crf in (24, 28, 32, 36):
+          "scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
+          "zoompan=%s:s=%dx%d:fps=%d:d=%d,"
+          "noise=alls=5:allf=t+u,vignette=PI/5,format=yuv420p"
+          % (sw, sh, sw, sh, expr, w, h, fps, frames))
+    for crf in (23, 26, 29, 33, 36):
         subprocess.run([FFMPEG, "-y", "-loop", "1", "-i", still, "-vf", vf,
                         "-t", str(seconds), "-c:v", "libx264", "-crf", str(crf),
-                        "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                        "-preset", "medium", "-pix_fmt", "yuv420p",
                         "-movflags", "+faststart", out],
                        check=True, capture_output=True)
         if os.path.getsize(out) <= max_bytes:
@@ -119,12 +180,12 @@ def render(still, out, seconds=4, fps=24, move="push_in", max_bytes=700_000):
     return probe(out)
 
 
-def make(prompt=None, image=None, seconds=4, move="push_in", out="clip.mp4", fps=24):
-    still = image or generate_still(prompt)
+def make(prompt=None, image=None, seconds=4, move="drift", out="clip.mp4", fps=24):
+    still = image or generate_still(to_english(prompt))
     info = render(still, out, seconds=seconds, fps=fps, move=move)
-    return {"kind": "spark/still-motion/v1", "prompt": prompt, "move": move,
-            "motion": "still+kenburns", "video": info,
-            "note": "a generated still with camera motion, not text-to-video"}
+    return {"kind": "spark/still-motion/v2", "prompt": prompt, "move": move,
+            "motion": "still+camera-move", "video": info,
+            "note": "الصورة مولّدة بالذكاء الاصطناعي، والحركة حركة كاميرا حقيقية عليها — مش فيديو مولّد"}
 
 
 def main():
