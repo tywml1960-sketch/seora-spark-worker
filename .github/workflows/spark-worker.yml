@@ -51,6 +51,12 @@ jobs:
           code2=$(curl -s -o /tmp/alive.txt -w '%{http_code}' -H "x-video-worker-key: $SEORA_WORKER_KEY" "https://seoraai.tyw-m-l1960.workers.dev/api/video-worker?op=aliveAt")
           echo "aliveAt http $code2"
           head -c 200 /tmp/alive.txt
+          # the step name cannot carry the result, so the colour does: red means
+          # the site refused this worker's key
+          if [ "$code" != "200" ]; then
+            echo "WORKER KEY REFUSED: stats returned $code"
+            exit 1
+          fi
       - name: poll for 5 hours 45 minutes
         env:
           SEORA_WORKER_KEY: ${{ secrets.SEORA_WORKER_KEY }}
