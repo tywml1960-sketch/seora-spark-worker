@@ -331,11 +331,15 @@ def render_depth_dolly(still, out, seconds=4, fps=24, max_bytes=700_000, size="1
 def make(prompt=None, image=None, seconds=4, move="drift", out="clip.mp4", fps=24,
          depth=True):
     still = image or generate_still(to_english(prompt))
+    depth_err = None
     if depth and os.environ.get("SPARK_NO_DEPTH") != "1":
         try:
             info = render_depth_dolly(still, out, seconds=seconds, fps=fps)
-        except Exception:
+        except Exception as ex:
             info = None
+            depth_err = "%s: %s" % (type(ex).__name__, str(ex)[:200])
+        if not info and not depth_err:
+            depth_err = "depth renderer returned None (deps, model download or ffmpeg failed)"
         if info:
             return {"kind": "spark/still-motion/v3", "prompt": prompt, "move": "depth_dolly",
                     "motion": "still+depth-dolly", "video": info,
@@ -343,9 +347,12 @@ def make(prompt=None, image=None, seconds=4, move="drift", out="clip.mp4", fps=2
                     "note": "الصورة مولّدة بالذكاء الاصطناعي، والحركة مبنية على خريطة عمق حقيقية "
                             "للمشهد (الأجسام القريبة بتتحرك أكتر من البعيدة) — مش فيديو مولّد"}
     info = render(still, out, seconds=seconds, fps=fps, move=move)
-    return {"kind": "spark/still-motion/v2", "prompt": prompt, "move": move,
+    meta = {"kind": "spark/still-motion/v2", "prompt": prompt, "move": move,
             "motion": "still+camera-move", "video": info,
             "note": "الصورة مولّدة بالذكاء الاصطناعي، والحركة حركة كاميرا حقيقية عليها — مش فيديو مولّد"}
+    if depth_err:
+        meta["depth_error"] = depth_err
+    return meta
 
 
 def main():
