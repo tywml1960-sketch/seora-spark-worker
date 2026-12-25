@@ -220,9 +220,12 @@ def _depth_model():
     path = os.path.join(DEPTH_CACHE, "model.onnx")
     if os.path.exists(path) and os.path.getsize(path) > 50_000_000:
         return path
-    req = urllib.request.Request(DEPTH_MODEL_URL, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=600) as r:
-        data = r.read()
+    try:
+        req = urllib.request.Request(DEPTH_MODEL_URL, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=600) as r:
+            data = r.read()
+    except Exception as ex:
+        raise RuntimeError("D2-model:%s" % (str(ex)[:80],))
     if len(data) < 50_000_000:
         raise RuntimeError("depth model download too small (%d bytes)" % len(data))
     tmp = path + ".part"
@@ -239,7 +242,12 @@ def _depth_map(still, width, height):
     from PIL import Image
 
     img = Image.open(still).convert("RGB").resize((width, height), Image.LANCZOS)
-    sess = ort.InferenceSession(_depth_model(), providers=["CPUExecutionProvider"])
+    try:
+        sess = ort.InferenceSession(_depth_model(), providers=["CPUExecutionProvider"])
+    except RuntimeError:
+        raise
+    except Exception as ex:
+        raise RuntimeError("D3-session:%s" % (str(ex)[:80],))
     inp = sess.get_inputs()[0]
     size = 518
     ratio = size / min(img.size)
@@ -250,7 +258,10 @@ def _depth_map(still, width, height):
     a = (a - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array(
         [0.229, 0.224, 0.225], dtype=np.float32)
     x = a.transpose(2, 0, 1)[None].astype(np.float32)
-    out = sess.run(None, {inp.name: x})[0]
+    try:
+        out = sess.run(None, {inp.name: x})[0]
+    except Exception as ex:
+        raise RuntimeError("D4-infer:%s" % (str(ex)[:80],))
     d = out[0][0] if out[0].ndim == 3 else out[0]
     d = (d - d.min()) / max(1e-6, float(d.max() - d.min()))
     dep = Image.fromarray((d * 255).astype(np.uint8)).resize((width, height), Image.BILINEAR)
@@ -265,8 +276,7 @@ def render_depth_dolly(still, out, seconds=4, fps=24, max_bytes=700_000, size="1
                        amplitude=46.0, vertical=16.0, push=0.05):
     """Still -> depth-displaced dolly -> mp4. Returns None if depth is unavailable."""
     if not _ensure_deps():
-        print("[depth] deps unavailable, falling back", file=sys.stderr)
-        return None
+        raise RuntimeError("D1-deps")
     import numpy as np
 
     w, h = (int(v) for v in size.split("x"))
@@ -350,6 +360,7 @@ def make(prompt=None, image=None, seconds=4, move="drift", out="clip.mp4", fps=2
             "note": "الصورة مولّدة بالذكاء الاصطناعي، والحركة حركة كاميرا حقيقية عليها — مش فيديو مولّد"}
     if depth_err:
         meta["depth_error"] = depth_err
+        meta["motion"] = "still+camera-move[" + depth_err.split(":")[0][:12] + "]"
     return meta
 
 
