@@ -258,7 +258,7 @@ def do_video(job, state):
     prompt = job.get("caption") or job.get("prompt") or "cinematic scene"
     seconds = float(job.get("seconds") or 4)
     out = os.path.join(tempfile.mkdtemp(prefix="sparkstill-"), "clip.mp4")
-    meta = still_motion.make(prompt=prompt, seconds=seconds, move="push_in", out=out)
+    meta = still_motion.make(prompt=prompt, seconds=seconds, move="drift", out=out)
     with open(out, "rb") as fh:
         payload = fh.read()
     return {"b64": base64.b64encode(payload).decode(), "motion": meta["motion"], "meta": meta}
@@ -282,7 +282,7 @@ def handle(job, state):
         if res:
             _req(BASE + "/api/video-worker",
                  {"op": "result", "id": jid, "ok": True, "b64": res["b64"],
-                  "motion": res["motion"], "note": "صورة مولّدة بحركة كاميرا، مش فيديو نصّي كامل"},
+                  "motion": res["motion"], "note": "الصورة مولّدة بالذكاء الاصطناعي، والحركة حركة كاميرا حقيقية عليها — مش فيديو مولّد"},
                  timeout=600)
         state["done"] += 1
         state["done_ids"].append(jid)
