@@ -29,9 +29,11 @@ jobs:
           set -euo pipefail
           mkdir -p worker state
           base="https://raw.githubusercontent.com/tywml1960-sketch/seora-spark-worker/main"
-          curl -fsS "$base/spark_loop.py"    -o worker/spark_loop.py
-          curl -fsS "$base/spark_one.py"     -o worker/spark_one.py
-          curl -fsS "$base/still_motion.py"  -o worker/still_motion.py
+          # raw.githubusercontent returns 503 now and then, and a failed fetch
+          # kills the whole 6-hour block: retry instead of dying
+          for f in spark_loop.py spark_one.py still_motion.py; do
+            curl -fsS --retry 6 --retry-delay 3 --retry-all-errors "$base/$f" -o "worker/$f"
+          done
           wc -c worker/*.py
 
       - name: ffmpeg
