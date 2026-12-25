@@ -123,26 +123,39 @@ def _get(url, timeout=60, headers=None):
     return json.loads(body)
 
 
-def other_worker_busy():
-    """True when another live worker is already generating a job.
+def other_worker_busy(state):
+    """True when another worker is genuinely mid-generation right now.
 
-    The fact comes from the queue itself, not from timing: a job the queue shows
-    as `running` under a different owner means someone is mid-generation. Only
-    one worker generates at a time, so the second and third runs stay standby
-    instead of racing the same keyless image provider.
+    The queue shows a job as `running` under an owner, but a worker that died
+    after claiming leaves that job running forever. If standby trusted that
+    blindly, every live worker would stand down for good and the queue would
+    stall with jobs pending behind a ghost. So a running job only counts as
+    "someone is busy" while it is younger than STALE_S; past that it is treated
+    as abandoned and the live worker claims work anyway.
     """
     try:
         d = _get("%s/api/video-worker?op=stats" % BASE, timeout=20) or {}
     except Exception:
         return False
+    now = time.time()
+    seen = state.setdefault("running_seen", {})
+    busy = False
+    live_ids = set()
     for job in d.get("jobs") or []:
-        if str(job.get("status") or "").lower() == "running":
-            owner = str(job.get("owner") or "")
-            if owner and owner != WORKER_ID:
-                return True
-    return False
-
-
+        if str(job.get("status") or "").lower() != "running":
+            continue
+        owner = str(job.get("owner") or "")
+        if not owner or owner == WORKER_ID:
+            continue
+        jid = job.get("id")
+        live_ids.add(jid)
+        first = seen.setdefault(jid, now)
+        if now - first < STALE_S:
+            busy = True
+    for jid in list(seen):
+        if jid not in live_ids:
+            seen.pop(jid, None)
+    return busy
 def claim_analysis():
     """op=next-analysis: the queue's own analysis queue, scoped to the worker key."""
     headers = {"x-spark-service": SPARK_TOKEN} if SPARK_TOKEN else None
@@ -298,7 +311,7 @@ def run(once=False, types=None):
         state["polls"] += 1
         state["last_poll_at"] = time.time()
         beat(caps)
-        if "video" in types and other_worker_busy():
+        if "video" in types and other_worker_busy(state):
             state["standby"] = state.get("standby", 0) + 1
             state["last_outcome"] = "standby"
             save_state(state)
