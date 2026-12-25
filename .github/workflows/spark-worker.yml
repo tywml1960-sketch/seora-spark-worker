@@ -45,9 +45,19 @@ jobs:
           SEORA_STATE: ${{ github.workspace }}/state/spark_loop_state.json
           SEORA_POLL_S: "15"
         run: |
-          timeout 20700 python3 worker/spark_loop.py || true
+          set +e
+          timeout 20700 python3 worker/spark_loop.py
+          code=$?
           echo "--- state ---"
           cat state/spark_loop_state.json || true
+          # 124 is the normal end of the 5h45m window. Anything else means the
+          # worker died (refused key, crash, network) and the queue has nobody
+          # polling it: fail the run so the email tells us instead of leaving a
+          # step that looks alive for six hours.
+          if [ $code -ne 0 ] && [ $code -ne 124 ]; then
+            echo "worker exited with $code"
+            exit $code
+          fi
 
       - name: save loop state
         if: always()
