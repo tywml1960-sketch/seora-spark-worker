@@ -17,15 +17,21 @@ jobs:
           curl -fsS --retry 5 --retry-all-errors https://raw.githubusercontent.com/tywml1960-sketch/seora-spark-worker/main/still_motion.py -o still_motion.py
           wc -c still_motion.py
       - name: still
-        run: ffmpeg -y -loglevel error -f lavfi -i "testsrc2=size=1280x720:duration=1" -frames:v 1 /tmp/x.jpg && ls -l /tmp/x.jpg
+        run: |
+          ffmpeg -y -loglevel error -f lavfi -i "testsrc2=size=1280x720:duration=1" -frames:v 1 /tmp/x.jpg
+          ls -l /tmp/x.jpg
       - name: depth run
         run: |
-          time python3 -c "
-import json, time, still_motion
-t0=time.time()
-meta = still_motion.make(image='/tmp/x.jpg', out='/tmp/o.mp4')
-print('ELAPSED', round(time.time()-t0,1))
-print(json.dumps(meta, ensure_ascii=False)[:800])
-"
+          cat > /tmp/depth_run.py <<'PYEOF'
+          import json, time, still_motion
+          print("DEPTH_READY", still_motion.DEPTH_READY, "ERR", getattr(still_motion, "DEPTH_ERR", ""))
+          t0 = time.time()
+          meta = still_motion.make(image="/tmp/x.jpg", out="/tmp/o.mp4")
+          print("ELAPSED", round(time.time() - t0, 1))
+          print(json.dumps(meta, ensure_ascii=False)[:800])
+          PYEOF
+          time python3 /tmp/depth_run.py
       - name: probe
-        run: ffprobe -v error -show_entries stream=width,height,nb_frames -of default=nw=1 /tmp/o.mp4; ls -l /tmp/o.mp4
+        run: |
+          ffprobe -v error -show_entries stream=width,height,nb_frames -of default=nw=1 /tmp/o.mp4
+          ls -l /tmp/o.mp4
