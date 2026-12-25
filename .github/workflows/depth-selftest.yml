@@ -23,7 +23,9 @@ jobs:
       - name: depth run
         run: |
           cat > /tmp/depth_run.py <<'PYEOF'
-          import json, time, still_motion
+          import json, os, sys, time
+          sys.path.insert(0, os.getcwd())
+          import still_motion
           print("DEPTH_READY", still_motion.DEPTH_READY, "ERR", getattr(still_motion, "DEPTH_ERR", ""))
           t0 = time.time()
           meta = still_motion.make(image="/tmp/x.jpg", out="/tmp/o.mp4")
