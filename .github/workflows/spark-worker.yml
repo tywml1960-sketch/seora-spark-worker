@@ -4,12 +4,15 @@ name: spark-worker
 # Cloudflare Worker does not have, so it runs here on a schedule instead.
 # One firing polls for ~5h45m and exits; the state cache carries the loop's
 # state file from run to run, so it resumes instead of starting over.
-# The cron fires every 6 hours, so even a late or skipped firing leaves a short
-# gap at most, and overlapping runs keep a worker alive almost all the time.
+# The cron fires every 3 hours and one firing lives ~5h45m, so consecutive runs
+# overlap by roughly 2h45m: a late, skipped or crashed firing still leaves a
+# worker polling. The overlap is deliberate - a second worker that picks
+# nothing up costs nothing, while a gap leaves a job sitting invisible in the
+# queue, which is the one thing we must never have.
 
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 */3 * * *"
   workflow_dispatch:
 
 jobs:
@@ -30,7 +33,7 @@ jobs:
           mkdir -p worker state
           base="https://raw.githubusercontent.com/tywml1960-sketch/seora-spark-worker/main"
           # raw.githubusercontent returns 503 now and then, and a failed fetch
-          # kills the whole 6-hour block: retry instead of dying
+          # kills the whole worker window: retry instead of dying
           for f in spark_loop.py spark_one.py still_motion.py; do
             curl -fsS --retry 6 --retry-delay 3 --retry-all-errors "$base/$f" -o "worker/$f"
           done
