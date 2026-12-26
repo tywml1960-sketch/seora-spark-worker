@@ -4,16 +4,21 @@ name: spark-worker
 # Cloudflare Worker does not have, so it runs here on a schedule instead.
 # One firing polls for ~5h45m and exits; the state cache carries the loop's
 # state file from run to run, so it resumes instead of starting over.
-# The cron fires every 3 hours and one firing lives ~5h45m, so consecutive runs
-# overlap by roughly 2h45m: a late, skipped or crashed firing still leaves a
-# worker polling. The overlap is deliberate - a second worker that picks
-# nothing up costs nothing, while a gap leaves a job sitting invisible in the
-# queue, which is the one thing we must never have.
+# Two things keep a worker alive, because GitHub's scheduler cannot be trusted
+# to fire: every run dispatches its own successor on the way out, and the cron
+# (every 3 hours, one firing ~5h45m) covers the case where a run dies before it
+# can hand over. The overlap is deliberate - a second worker that picks nothing
+# up costs nothing, while a gap leaves a job sitting invisible in the queue,
+# which is the one thing we must never have.
 
 on:
   schedule:
     - cron: "0 */3 * * *"
   workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
 
 jobs:
   run:
@@ -86,3 +91,19 @@ jobs:
         with:
           path: state
           key: spark-state-${{ github.run_id }}
+
+      - name: hand off to the next run
+        # GitHub's scheduler drops firings: on 26 Dec the 12:00Z and 15:00Z
+        # cron slots produced no run at all. A normal run therefore starts its
+        # own successor, so the queue never waits for the scheduler. The cron
+        # stays as the cover for the case this step cannot run, a crashed job.
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          curl -sS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/spark-worker.yml/dispatches" \
+            -d '{"ref":"main"}' -w "next run dispatch http %{http_code}\n"
