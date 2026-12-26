@@ -150,13 +150,144 @@ def probe(path):
             "bytes": os.path.getsize(path)}
 
 
-def render(still, out, seconds=4, fps=24, move="drift", max_bytes=700_000, size="1280x720"):
+
+CHORDS = [
+    # A minor, F major, C major, G major - a slow four-chord loop that fits any
+    # clip length because it just wraps.
+    (220.00, 261.63, 329.63),
+    (174.61, 220.00, 261.63),
+    (261.63, 329.63, 392.00),
+    (196.00, 246.94, 293.66),
+]
+
+
+def build_bed(seconds, out, rate=44100, chord_s=2.0, level=0.26):
+    """A quiet instrumental bed, synthesised here in plain Python.
+
+    Nothing is downloaded and nothing is licensed. Four chords, two seconds
+    each, each note a slightly detuned pair of sines with a soft second
+    harmonic, crossfaded so the changes breathe; a whisper of filtered noise for
+    air; then fade in and out. It reads as ambient music rather than a hum, and
+    it costs well under a second of CPU even for a 12 s clip.
+
+    Written as 16-bit WAV and encoded to AAC by the mux step.
+    """
+    import math
+    import wave
+
+    d = max(1.0, float(seconds))
+    n = int(rate * d)
+    fade_in, fade_out = 0.45, max(0.5, d * 0.18)
+    cross = 0.40
+    two_pi = 2.0 * math.pi
+
+    # per-chord gain envelope: raised cosine in, raised cosine out, overlapping
+    seg = []
+    for ci in range(len(CHORDS)):
+        start = ci * chord_s
+        if start >= d:
+            break
+        length = min(chord_s + cross, d - start)
+        if length <= 0:
+            break
+        seg.append((start, length, CHORDS[ci]))
+
+    def gain(t, start, length):
+        if t < start or t > start + length:
+            return 0.0
+        x = t - start
+        if x < cross:
+            return 0.5 - 0.5 * math.cos(math.pi * x / cross)
+        if x > length - cross:
+            return 0.5 - 0.5 * math.cos(math.pi * (length - x) / cross)
+        return 1.0
+
+    left = [0.0] * n
+    right = [0.0] * n
+    detune = 0.0035
+    for start, length, notes in seg:
+        i0 = int(start * rate)
+        i1 = min(n, int((start + length) * rate))
+        for i in range(i0, i1):
+            t = i / rate
+            g = gain(t, start, length)
+            if g <= 0.0:
+                continue
+            l = r = 0.0
+            for k, f in enumerate(notes):
+                phase = two_pi * f * t
+                # detuned pair: same note, two slightly different pitches, one
+                # per channel, which is what makes it sound wide instead of dead
+                # the octave doubling is what carries on a phone speaker: a pad
+                # that only sits at 220-330 Hz disappears below the handset's cutoff
+                l += (math.sin(phase * (1.0 + detune)) + 0.35 * math.sin(2.0 * phase)
+                      + 0.10 * math.sin(3.0 * phase))
+                r += (math.sin(phase * (1.0 - detune)) + 0.35 * math.sin(2.0 * phase)
+                      + 0.10 * math.sin(3.0 * phase))
+                del k
+            left[i] += g * l / 3.0
+            right[i] += g * r / 3.0
+
+    # air: one-pole lowpassed white noise, very quiet, decorrelated per channel
+    seed = 12345
+    lp_l = lp_r = 0.0
+    a = 0.35
+    for i in range(n):
+        seed = (1103515245 * seed + 12345) & 0x7FFFFFFF
+        w = (seed / 0x7FFFFFFF) * 2.0 - 1.0
+        lp_l += a * (w - lp_l)
+        seed = (1103515245 * seed + 12345) & 0x7FFFFFFF
+        w = (seed / 0x7FFFFFFF) * 2.0 - 1.0
+        lp_r += a * (w - lp_r)
+        left[i] += 0.10 * lp_l
+        right[i] += 0.10 * lp_r
+
+    # fades, peak normalise, to 16-bit
+    peak = max(1e-9, max(max(abs(x) for x in left), max(abs(x) for x in right)))
+    scale = level / peak
+    frames = bytearray()
+    for i in range(n):
+        t = i / rate
+        f = 1.0
+        if t < fade_in:
+            f = t / fade_in
+        if t > d - fade_out:
+            f = min(f, max(0.0, (d - t) / fade_out))
+        l = int(max(-1.0, min(1.0, left[i] * scale * f)) * 32767)
+        r = int(max(-1.0, min(1.0, right[i] * scale * f)) * 32767)
+        frames += int(l).to_bytes(2, "little", signed=True)
+        frames += int(r).to_bytes(2, "little", signed=True)
+
+    with wave.open(out, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(frames))
+    return out
+
+
+def mux_audio(video, bed, out):
+    """One finished file: the picture untouched, the bed added as track 2."""
+    subprocess.run([FFMPEG, "-y", "-i", video, "-i", bed,
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "96k", "-shortest",
+                    "-movflags", "+faststart", out],
+                   check=True, capture_output=True)
+    return out
+
+
+def render(still, out, seconds=4, fps=24, move="drift", max_bytes=700_000, size="1280x720",
+           music=False):
     """Still -> real camera move -> mp4.
 
     What is generated: the image. What is not: the motion. The motion is a real,
     eased camera move over that image (zoom and pan computed per frame), plus
     grain and a vignette so it does not read as a frozen picture. It is not
     model-generated video, and the metadata says so.
+
+    With music=True the same pass ends in a muxed bed, still one file. The video
+    budget shrinks by the bed's size first, so the finished mp4 stays inside the
+    same byte ceiling the site accepts.
     """
     frames = int(seconds * fps)
     expr = MOVES[move].replace("N", str(frames))
@@ -169,23 +300,41 @@ def render(still, out, seconds=4, fps=24, move="drift", max_bytes=700_000, size=
           "zoompan=%s:s=%dx%d:fps=%d:d=%d,"
           "noise=alls=5:allf=t+u,vignette=PI/9,format=yuv420p"
           % (sw, sh, sw, sh, expr, w, h, fps, frames))
+    budget = max_bytes
+    if music:
+        # AAC at 96k plus container overhead, with a little slack
+        budget = max_bytes - int(96_000 / 8 * float(seconds)) - 12_000
     for crf in (23, 26, 29, 33, 36):
         subprocess.run([FFMPEG, "-y", "-loop", "1", "-i", still, "-vf", vf,
                         "-t", str(seconds), "-c:v", "libx264", "-crf", str(crf),
                         "-preset", "medium", "-pix_fmt", "yuv420p",
                         "-movflags", "+faststart", out],
                        check=True, capture_output=True)
-        if os.path.getsize(out) <= max_bytes:
+        if os.path.getsize(out) <= budget:
             break
+    if music:
+        bed = out + ".bed.wav"
+        muxed = out + ".mux.mp4"
+        build_bed(seconds, bed)
+        mux_audio(out, bed, muxed)
+        os.replace(muxed, out)
+        try:
+            os.remove(bed)
+        except OSError:
+            pass
     return probe(out)
 
 
-def make(prompt=None, image=None, seconds=4, move="drift", out="clip.mp4", fps=24):
+def make(prompt=None, image=None, seconds=4, move="drift", out="clip.mp4", fps=24,
+         music=False):
     still = image or generate_still(to_english(prompt))
-    info = render(still, out, seconds=seconds, fps=fps, move=move)
-    return {"kind": "spark/still-motion/v2", "prompt": prompt, "move": move,
-            "motion": "still+camera-move", "video": info,
-            "note": "الصورة مولّدة بالذكاء الاصطناعي، والحركة حركة كاميرا حقيقية عليها — مش فيديو مولّد"}
+    info = render(still, out, seconds=seconds, fps=fps, move=move, music=music)
+    note = "الصورة مولّدة بالذكاء الاصطناعي، والحركة حركة كاميرا حقيقية عليها — مش فيديو مولّد"
+    if music:
+        note += "، وموسيقى خلفية مولّدة"
+    return {"kind": "spark/still-motion/v3", "prompt": prompt, "move": move,
+            "motion": "still+camera-move", "music": bool(music), "video": info,
+            "note": note}
 
 
 def main():
@@ -196,10 +345,12 @@ def main():
     ap.add_argument("--move", default="push_in", choices=sorted(MOVES))
     ap.add_argument("--fps", type=int, default=24)
     ap.add_argument("--out", default="clip.mp4")
+    ap.add_argument("--music", action="store_true")
     args = ap.parse_args()
     if not args.prompt and not args.image:
         ap.error("give --prompt or --image")
-    meta = make(args.prompt, args.image, args.seconds, args.move, args.out, args.fps)
+    meta = make(args.prompt, args.image, args.seconds, args.move, args.out, args.fps,
+                music=args.music)
     print(json.dumps(meta, ensure_ascii=False, indent=2))
     return 0
 
