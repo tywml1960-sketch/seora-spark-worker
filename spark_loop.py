@@ -41,7 +41,15 @@ KEY = os.environ.get("SEORA_WORKER_KEY", "")
 SPARK_TOKEN = os.environ.get("SEORA_SPARK_TOKEN", "")
 STATE_PATH = os.environ.get("SEORA_STATE", "/tmp/spark_loop_state.json")
 WORKER_ID = os.environ.get("SEORA_WORKER_ID") or ("spark-loop-" + str(int(time.time())))
-POLL_S = int(os.environ.get("SEORA_POLL_S", "20"))
+# Poll for work slowly: every poll is a request against the site's queue
+# object, and that object has a daily request budget. A clip waiting an
+# extra minute is cheaper than a queue that runs out of budget and takes
+# every job down with it.
+POLL_S = int(os.environ.get("SEORA_POLL_S", "60"))
+IDLE_POLL_S = int(os.environ.get("SEORA_IDLE_POLL_S", "120"))
+# the heartbeat keeps its own faster cadence inside a nap, so the worker
+# never looks dead while it is between work polls
+BEAT_S = int(os.environ.get("SEORA_BEAT_S", "15"))
 # a running job older than this is treated as abandoned, not as a busy worker
 STALE_S = int(os.environ.get("SEORA_STALE_S", "90"))
 LEASE_MS = int(os.environ.get("SEORA_LEASE_MS", "90000"))
@@ -311,6 +319,23 @@ def handle(job, state):
     raise ValueError("unknown job type %r" % jtype)
 
 
+def nap(seconds, caps):
+    """Wait, but stay visible: the heartbeat keeps ticking while the work poll
+    itself is far apart, so liveness costs the queue object a fraction of what
+    a tight poll loop would."""
+    end = time.time() + seconds
+    while True:
+        left = end - time.time()
+        if left <= 0:
+            return
+        time.sleep(min(BEAT_S, left))
+        if end - time.time() > 0:
+            try:
+                beat(caps)
+            except Exception:
+                pass
+
+
 def run(once=False, types=None):
     state = load_state()
     caps = "cpu" if not GPU else "gpu"
@@ -325,7 +350,7 @@ def run(once=False, types=None):
             save_state(state)
             if once:
                 return state
-            time.sleep(POLL_S)
+            nap(IDLE_POLL_S, caps)
             continue
         try:
             job = claim("analysis") if "analysis" in types else None
@@ -349,7 +374,8 @@ def run(once=False, types=None):
         save_state(state)
         if once:
             return state
-        time.sleep(POLL_S)
+        # an idle poll backs off further; work keeps the normal cadence
+        nap(POLL_S if job else IDLE_POLL_S, caps)
 
 
 def main():
