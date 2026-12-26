@@ -77,7 +77,11 @@ jobs:
         env:
           SEORA_WORKER_KEY: ${{ secrets.SEORA_WORKER_KEY }}
           SEORA_STATE: ${{ github.workspace }}/state/spark_loop_state.json
-          SEORA_POLL_S: "15"
+          # work polls are expensive: every one is a request against the site's
+          # queue object, which has a daily budget. Liveness is kept by the
+          # worker's own heartbeat between polls.
+          SEORA_POLL_S: "60"
+          SEORA_IDLE_POLL_S: "120"
         run: |
           set +e
           timeout 20700 python3 worker/spark_loop.py
