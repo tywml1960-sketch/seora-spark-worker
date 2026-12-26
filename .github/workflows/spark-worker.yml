@@ -20,6 +20,13 @@ permissions:
   actions: write
   contents: read
 
+# One run at a time, one waiting. When the running job ends the waiting one
+# starts immediately, which is the hand-off without any fan-out: a run that
+# fails cannot spawn a successor, and a successor cannot spawn two.
+concurrency:
+  group: spark-worker
+  cancel-in-progress: false
+
 jobs:
   run:
     runs-on: ubuntu-latest
@@ -66,6 +73,7 @@ jobs:
             exit 1
           fi
       - name: poll for 5 hours 45 minutes
+        id: poll
         env:
           SEORA_WORKER_KEY: ${{ secrets.SEORA_WORKER_KEY }}
           SEORA_STATE: ${{ github.workspace }}/state/spark_loop_state.json
@@ -97,7 +105,12 @@ jobs:
         # cron slots produced no run at all. A normal run therefore starts its
         # own successor, so the queue never waits for the scheduler. The cron
         # stays as the cover for the case this step cannot run, a crashed job.
-        if: always()
+        # Only after a real polling window. With always() a run that dies in the
+        # key check - which is exactly what happens when the site's queue is
+        # down - spawned a successor that died the same way, and those spawned
+        # more: on 26 Dec that burned ten runs in two minutes. A failed run now
+        # hands off to nobody; the cron and the watchdog cover it.
+        if: steps.poll.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
