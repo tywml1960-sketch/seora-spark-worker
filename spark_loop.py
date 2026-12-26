@@ -272,8 +272,12 @@ def do_video(job, state):
 
     prompt = job.get("caption") or job.get("prompt") or "cinematic scene"
     seconds = float(job.get("seconds") or 4)
+    # the site's video panel sends music:true only when he taps «بموسيقى»; the
+    # toggle defaults to off, so an absent key means silence, same as the UI
+    music = bool(job.get("music"))
     out = os.path.join(tempfile.mkdtemp(prefix="sparkstill-"), "clip.mp4")
-    meta = still_motion.make(prompt=prompt, seconds=seconds, move="drift", out=out)
+    meta = still_motion.make(prompt=prompt, seconds=seconds, move="drift", out=out,
+                             music=music)
     with open(out, "rb") as fh:
         payload = fh.read()
     return {"b64": base64.b64encode(payload).decode(), "motion": meta["motion"], "meta": meta}
@@ -297,7 +301,9 @@ def handle(job, state):
         if res:
             _req(BASE + "/api/video-worker",
                  {"op": "result", "id": jid, "ok": True, "b64": res["b64"],
-                  "motion": res["motion"], "note": "الصورة مولّدة بالذكاء الاصطناعي، والحركة حركة كاميرا حقيقية عليها — مش فيديو مولّد"},
+                  "motion": res["motion"],
+                  "note": (res.get("meta") or {}).get("note")
+                          or "الصورة مولّدة بالذكاء الاصطناعي، والحركة حركة كاميرا حقيقية عليها — مش فيديو مولّد"},
                  timeout=600)
         state["done"] += 1
         state["done_ids"].append(jid)
