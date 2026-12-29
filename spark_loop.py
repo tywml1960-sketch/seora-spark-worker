@@ -28,6 +28,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -53,6 +54,8 @@ BEAT_S = int(os.environ.get("SEORA_BEAT_S", "15"))
 # a running job older than this is treated as abandoned, not as a busy worker
 STALE_S = int(os.environ.get("SEORA_STALE_S", "90"))
 LEASE_MS = int(os.environ.get("SEORA_LEASE_MS", "90000"))
+# how many times this worker may hand a job back before it says what broke
+MAX_RELEASES = int(os.environ.get("SEORA_MAX_RELEASES", "3"))
 UA = "SeoraSparkLoop/1.0"
 
 
@@ -84,6 +87,8 @@ def load_state():
     s.setdefault("held", 0)
     s.setdefault("done_ids", [])
     s.setdefault("hold_until", {})
+    s.setdefault("releases", {})
+    s.setdefault("failed", 0)
     s.setdefault("last_error", None)
     s.setdefault("last_poll_at", None)
     s.setdefault("last_job", None)
@@ -160,7 +165,17 @@ def other_worker_busy(state):
         jid = job.get("id")
         live_ids.add(jid)
         first = seen.setdefault(jid, now)
-        if now - first < STALE_S:
+        # A lease that is still in the future is the strongest signal: the
+        # worker holding it renewed it, so it is alive and mid-render.
+        lease_left = None
+        try:
+            if job.get("lease_until"):
+                lease_left = float(job["lease_until"]) / 1000.0 - now
+        except Exception:
+            lease_left = None
+        if lease_left is not None and lease_left > 5:
+            busy = True
+        elif now - first < STALE_S:
             busy = True
     for jid in list(seen):
         if jid not in live_ids:
@@ -212,8 +227,52 @@ def beat(caps):
 def renew(job_id):
     try:
         _req("%s/api/video-worker?op=renew&id=%s&lease=%d" % (BASE, job_id, LEASE_MS), timeout=20)
+        return True
     except Exception:
-        pass
+        return False
+
+
+class LeaseKeeper:
+    """Hold the claim for as long as the work actually runs.
+
+    The queue reclaims a job whose lease has lapsed. One renew after the claim
+    is not enough: a render that takes longer than LEASE_MS used to lose its
+    claim mid-flight, the queue handed the same job to the next poll, and every
+    attempt was thrown away until the retry budget ran out — the job died 48
+    minutes later with `lease_expired_after_retries` and the user got a generic
+    failure for work that was never actually attempted to completion.
+
+    This thread renews at a third of the lease, so the claim only lapses if the
+    process really died.
+    """
+
+    def __init__(self, job_id, lease_ms=None):
+        self.job_id = job_id
+        self.lease_ms = int(lease_ms or LEASE_MS)
+        self.every = max(10.0, self.lease_ms / 3000.0)
+        self._stop = threading.Event()
+        self.renewals = 0
+        self.last_ok = None
+        self._t = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        while not self._stop.wait(self.every):
+            ok = renew(self.job_id)
+            self.last_ok = ok
+            if ok:
+                self.renewals += 1
+
+    def __enter__(self):
+        self._t.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        try:
+            self._t.join(timeout=5)
+        except Exception:
+            pass
+        return False
 
 
 def fetch_video(video_id):
@@ -360,17 +419,42 @@ def run(once=False, types=None):
             state["last_error"] = "%s: %s" % (type(ex).__name__, str(ex)[:200])
             job = None
         if job:
+            jid = job.get("id")
             state["claimed"] += 1
-            state["last_job"] = {"id": job.get("id"), "type": job.get("type"), "at": time.time()}
-            renew(job.get("id"))
+            state["last_job"] = {"id": jid, "type": job.get("type"), "at": time.time()}
+            renew(jid)
+            keeper = LeaseKeeper(jid)
             try:
-                outcome = handle(job, state)
+                with keeper:
+                    outcome = handle(job, state)
                 state["last_outcome"] = outcome
             except Exception as ex:
-                # a job we cannot finish is released, never failed for the user
-                state["held"] += 1
-                state["hold_until"][job.get("id")] = time.time() + 45
-                state["last_error"] = "%s: %s" % (type(ex).__name__, str(ex)[:200])
+                reason = "%s: %s" % (type(ex).__name__, str(ex)[:200])
+                releases = state.setdefault("releases", {})
+                releases[jid] = int(releases.get(jid, 0)) + 1
+                state["last_error"] = reason
+                if releases[jid] >= MAX_RELEASES:
+                    # Give up loudly instead of letting the retry budget burn:
+                    # the row says what actually went wrong, in one place, now.
+                    try:
+                        post_result(jid, ok=False,
+                                    error="render_failed after %d tries: %s" % (releases[jid], reason))
+                        state.setdefault("failed", 0)
+                        state["failed"] += 1
+                        state["done_ids"].append(jid)
+                        state["last_outcome"] = "failed"
+                    except Exception as ex2:
+                        state["last_error"] = reason + " | post_failed: %s" % str(ex2)[:120]
+                        state["held"] += 1
+                        state["hold_until"][jid] = time.time() + 45
+                else:
+                    # a job we cannot finish yet is released, never failed for
+                    # the user, until it has been released MAX_RELEASES times
+                    state["held"] += 1
+                    state["hold_until"][jid] = time.time() + 45
+            finally:
+                if keeper.renewals:
+                    state["last_lease_renewals"] = keeper.renewals
         save_state(state)
         if once:
             return state
@@ -392,8 +476,8 @@ def main():
         STATE_PATH = args.state
     types = args.types.split(",") if args.types else None
     st = run(once=args.once, types=types)
-    print(json.dumps({k: st[k] for k in ("polls", "claimed", "done", "held", "last_outcome",
-                                         "last_error", "worker", "uptime_s") if k in st}, indent=2))
+    print(json.dumps({k: st[k] for k in ("polls", "claimed", "done", "held", "failed", "last_outcome",
+                                         "last_error", "last_lease_renewals", "worker", "uptime_s") if k in st}, indent=2))
 
 
 if __name__ == "__main__":
